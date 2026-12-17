@@ -1,0 +1,97 @@
+name: Deploy Geospatial UI to GCP Cloud Run
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/deploy-cloud-run.yml"
+  workflow_dispatch:
+    inputs:
+      vite_api_base_url:
+        description: "Optional FastAPI backend URL (leave empty for Demo Replay Mode)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: "cloud-run-frontend"
+  cancel-in-progress: false
+
+env:
+  GCP_REGION: europe-west1
+  AR_REPOSITORY: ${{ vars.AR_REPOSITORY || 'smart-grid-ui' }}
+  SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'saudi-smart-grid-ui' }}
+  IMAGE_NAME: saudi-smart-grid-ui
+
+jobs:
+  build-and-deploy:
+    name: Build, Push to Artifact Registry & Deploy to Cloud Run
+    runs-on: ubuntu-latest
+    environment:
+      name: cloud-run-production
+      url: ${{ steps.deploy.outputs.url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${{ env.GCP_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push container image to Artifact Registry
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/${{ env.IMAGE_NAME }}:latest
+          build-args: |
+            VITE_BASE_PATH=/
+            VITE_API_BASE_URL=${{ inputs.vite_api_base_url || vars.VITE_API_BASE_URL || '' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ env.SERVICE_NAME }}
+          region: ${{ env.GCP_REGION }}
+          image: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          flags: >-
+            --allow-unauthenticated
+            --port=8080
+            --cpu=1
+            --memory=256Mi
+            --min-instances=0
+            --max-instances=5
+            --concurrency=80
+            --cpu-throttling
+
+      - name: Publish deployment summary
+        run: |
+          echo "### Cloud Run Deployment Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Service:** \`${{ env.SERVICE_NAME }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Region:** \`${{ env.GCP_REGION }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Image:** \`${{ env.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **URL:** ${{ steps.deploy.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"
